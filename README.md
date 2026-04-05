@@ -1,1 +1,95 @@
-[![Review Assignment Due Date](https://classroom.github.com/assets/deadline-readme-button-22041afd0340ce965d47ae6ef1cefeee28c7c493a6346c4f15d667ab976d596c.svg)](https://classroom.github.com/a/uvnTmvcw)
+# Room Booking Service
+
+Сервис бронирования переговорок. Go + PostgreSQL + Docker Compose.
+
+## Запуск
+
+```bash
+make up
+# или
+docker-compose up --build
+```
+
+Сервис поднимается на `localhost:8080`.
+
+## Тесты
+
+```bash
+# Юнит-тесты
+go test ./internal/...
+
+# Покрытие
+go test ./internal/... -coverprofile=coverage.out
+go tool cover -func=coverage.out
+
+# E2E
+go test ./tests/e2e/... -v
+```
+
+## Наполнение БД тестовыми данными
+
+```bash
+make seed
+```
+
+Создаёт 3 переговорки, 3 расписания и 3 брони через HTTP API.
+
+## API
+
+[api.yaml](api.yaml)
+
+| Метод | Путь | Роль |
+|-------|------|------|
+| POST | `/dummyLogin` | публичный |
+| GET  | `/_info` | публичный |
+| GET  | `/rooms/list` | admin, user |
+| POST | `/rooms/create` | admin |
+| POST | `/rooms/{roomId}/schedule/create` | admin |
+| GET  | `/rooms/{roomId}/slots/list?date=YYYY-MM-DD` | admin, user |
+| POST | `/bookings/create` | user |
+| GET  | `/bookings/list` | admin |
+| GET  | `/bookings/my` | user |
+| POST | `/bookings/{bookingId}/cancel` | user |
+
+---
+
+### Когда и как генерировать слоты?
+
+- ленивая генерация при запросе.
+
+При вызове `GET /rooms/{roomId}/slots/list?date=...` сервис проверяет, есть ли слоты на эту дату, и если нет - создаёт их через `INSERT ... ON CONFLICT (room_id, start_time) DO NOTHING`.
+
+Почему не pre-generation при создании расписания:
+- Исчезает окно рассинхронизации: расписание создано, а слоты ещё не сгенерированы - при ленивой генерации такого состояния не бывает.
+- Не нужен фоновый воркер или планировщик.
+- Конкурентные запросы к одному дню безопасны - `ON CONFLICT DO NOTHING` гарантирует идемпотентность на уровне БД.
+
+Почему не скользящее окно (pre-generate N дней вперёд): Задание говорит, что 99.9% запросов - в пределах ближайших 7 дней. Это аргумент в пользу кеша, но не в пользу pre-generation: при ленивой генерации уже запрошенные дни лежат в БД и повторный запрос не генерирует ничего нового - тот же результат, проще код.
+
+### Стабильные UUID для слотов
+
+Слоты должны иметь UUID, сохранённый в БД, чтобы бронирование по `slotId` было возможно. При ленивой генерации один и тот же слот может быть запрошен несколько раз - UUID должен совпадать.
+
+Решение: UUID v5 (SHA-1) от фиксированного namespace + `roomID + startTime`. Это детерминировано: один и тот же слот всегда получает один и тот же UUID вне зависимости от того, кто и когда его запросил.
+
+### Гонка при одновременном бронировании одного слота
+
+На таблице `bookings` создан частичный уникальный индекс:
+
+```sql
+CREATE UNIQUE INDEX idx_bookings_active_slot ON bookings(slot_id) WHERE status = 'active';
+```
+
+Два одновременных запроса на бронирование одного слота - один пройдёт, второй получит ошибку constraint violation, которая транслируется в 409 `SLOT_ALREADY_BOOKED`. Application-level локи не нужны.
+
+### Идемпотентность отмены брони
+
+`POST /bookings/{bookingId}/cancel` всегда возвращает 200 с текущим состоянием брони, даже если она уже была отменена ранее. Повторный вызов - не ошибка.
+
+### Фиксированные UUID в dummyLogin
+
+Каждая роль всегда возвращает один и тот же UUID:
+- admin: `11111111-1111-1111-1111-111111111111`
+- user:  `22222222-2222-2222-2222-222222222222`
+
+Это нужно для стабильности тестовых сценариев: можно проверить, что пользователь не может отменить чужую бронь, и этот сценарий будет воспроизводимым.
