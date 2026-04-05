@@ -1,4 +1,4 @@
-module github.com/internships-backend/test-backend-AndreSS-ntp.git
+module github.com/internships-backend/test-backend-AndreSS-ntp/MeetRoomsBooker
 
 go 1.26.1
 
